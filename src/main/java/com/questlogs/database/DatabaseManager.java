@@ -6,6 +6,7 @@ import com.questlogs.models.PlayerStats;
 import java.io.File;
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Logger;
 
 /**
@@ -17,6 +18,10 @@ public class DatabaseManager {
     private final Logger logger;
     private final File databaseFile;
     private Connection connection;
+    
+    // The connection is shared by the main thread and the threads that save, so every use holds
+    // this lock. It is fair: the main thread waits for one player's save at most, not for all.
+    private final ReentrantLock connectionLock = new ReentrantLock(true);
     
     public DatabaseManager(QuestLogsPlugin plugin) {
         this.plugin = plugin;
@@ -150,6 +155,7 @@ public class DatabaseManager {
         PlayerStats stats = new PlayerStats(playerId);
         String uuidString = playerId.toString();
         
+        connectionLock.lock();
         try {
             // Load basic player stats
             String query = "SELECT * FROM players WHERE uuid = ?";
@@ -189,6 +195,8 @@ public class DatabaseManager {
         } catch (SQLException e) {
             logger.warning("Failed to load stats for player " + playerId);
             e.printStackTrace();
+        } finally {
+            connectionLock.unlock();
         }
         
         return stats;
@@ -218,46 +226,70 @@ public class DatabaseManager {
     }
     
     /**
-     * Save player statistics to database
+     * Save player statistics to database, all or nothing
+     * 
+     * @return false if the stats could not be saved
      */
-    public void savePlayerStats(PlayerStats stats) {
-        String uuidString = stats.getPlayerId().toString();
-        
+    public boolean savePlayerStats(PlayerStats stats) {
+        connectionLock.lock();
         try {
-            // Save basic player stats
-            String upsert = "INSERT OR REPLACE INTO players (uuid, total_blocks_explored, quests_completed, challenges_won, challenges_participated, playtime, first_seen, last_seen) " +
-                          "VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
-            try (PreparedStatement stmt = connection.prepareStatement(upsert)) {
-                stmt.setString(1, uuidString);
-                stmt.setInt(2, stats.getTotalBlocksExplored());
-                stmt.setInt(3, stats.getQuestsCompleted());
-                stmt.setInt(4, stats.getChallengesWon());
-                stmt.setInt(5, stats.getChallengesParticipated());
-                stmt.setLong(6, stats.getPlaytime());
-                stmt.setLong(7, stats.getFirstSeen());
-                stmt.setLong(8, stats.getLastSeen());
-                stmt.executeUpdate();
+            boolean committed = false;
+            connection.setAutoCommit(false);
+            try {
+                writePlayerStats(stats);
+                connection.commit();
+                committed = true;
+            } finally {
+                try {
+                    if (!committed) {
+                        connection.rollback();
+                    }
+                } finally {
+                    connection.setAutoCommit(true);
+                }
             }
-            
-            // Save blocks mined
-            saveStatMap("blocks_mined", "block_type", uuidString, stats.getBlocksMined());
-            
-            // Save blocks broken
-            saveStatMap("blocks_broken", "block_type", uuidString, stats.getBlocksBroken());
-            
-            // Save blocks placed
-            saveStatMap("blocks_placed", "block_type", uuidString, stats.getBlocksPlaced());
-            
-            // Save items crafted
-            saveStatMap("items_crafted", "item_type", uuidString, stats.getItemsCrafted());
-            
-            // Save mobs killed
-            saveStatMap("mobs_killed", "mob_type", uuidString, stats.getMobsKilled());
-            
+            return true;
         } catch (SQLException e) {
             logger.warning("Failed to save stats for player " + stats.getPlayerId());
             e.printStackTrace();
+            return false;
+        } finally {
+            connectionLock.unlock();
         }
+    }
+    
+    private void writePlayerStats(PlayerStats stats) throws SQLException {
+        String uuidString = stats.getPlayerId().toString();
+        
+        // Save basic player stats
+        String upsert = "INSERT OR REPLACE INTO players (uuid, total_blocks_explored, quests_completed, challenges_won, challenges_participated, playtime, first_seen, last_seen) " +
+                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+        try (PreparedStatement stmt = connection.prepareStatement(upsert)) {
+            stmt.setString(1, uuidString);
+            stmt.setInt(2, stats.getTotalBlocksExplored());
+            stmt.setInt(3, stats.getQuestsCompleted());
+            stmt.setInt(4, stats.getChallengesWon());
+            stmt.setInt(5, stats.getChallengesParticipated());
+            stmt.setLong(6, stats.getPlaytime());
+            stmt.setLong(7, stats.getFirstSeen());
+            stmt.setLong(8, stats.getLastSeen());
+            stmt.executeUpdate();
+        }
+        
+        // Save blocks mined
+        saveStatMap("blocks_mined", "block_type", uuidString, stats.getBlocksMined());
+        
+        // Save blocks broken
+        saveStatMap("blocks_broken", "block_type", uuidString, stats.getBlocksBroken());
+        
+        // Save blocks placed
+        saveStatMap("blocks_placed", "block_type", uuidString, stats.getBlocksPlaced());
+        
+        // Save items crafted
+        saveStatMap("items_crafted", "item_type", uuidString, stats.getItemsCrafted());
+        
+        // Save mobs killed
+        saveStatMap("mobs_killed", "mob_type", uuidString, stats.getMobsKilled());
     }
     
     /**
@@ -308,6 +340,7 @@ public class DatabaseManager {
     public Set<UUID> getAllPlayerIds() {
         Set<UUID> playerIds = new HashSet<>();
         
+        connectionLock.lock();
         try {
             String query = "SELECT uuid FROM players";
             try (Statement stmt = connection.createStatement();
@@ -325,6 +358,8 @@ public class DatabaseManager {
         } catch (SQLException e) {
             logger.warning("Failed to load player IDs from database");
             e.printStackTrace();
+        } finally {
+            connectionLock.unlock();
         }
         
         return playerIds;
@@ -336,6 +371,7 @@ public class DatabaseManager {
     public List<Map.Entry<UUID, Integer>> getTopChallengeWinners(int limit) {
         List<Map.Entry<UUID, Integer>> topPlayers = new ArrayList<>();
         
+        connectionLock.lock();
         try {
             String query = "SELECT uuid, challenges_won FROM players " +
                           "WHERE challenges_won > 0 " +
@@ -358,6 +394,8 @@ public class DatabaseManager {
         } catch (SQLException e) {
             logger.warning("Failed to get top challenge winners");
             e.printStackTrace();
+        } finally {
+            connectionLock.unlock();
         }
         
         return topPlayers;
@@ -369,6 +407,7 @@ public class DatabaseManager {
     public List<Map.Entry<UUID, Integer>> getTopChallengeParticipants(int limit) {
         List<Map.Entry<UUID, Integer>> topPlayers = new ArrayList<>();
         
+        connectionLock.lock();
         try {
             String query = "SELECT uuid, challenges_participated FROM players " +
                           "WHERE challenges_participated > 0 " +
@@ -391,6 +430,8 @@ public class DatabaseManager {
         } catch (SQLException e) {
             logger.warning("Failed to get top challenge participants");
             e.printStackTrace();
+        } finally {
+            connectionLock.unlock();
         }
         
         return topPlayers;
@@ -402,6 +443,7 @@ public class DatabaseManager {
     public List<Map.Entry<UUID, Long>> getTopByPlaytime(int limit) {
         List<Map.Entry<UUID, Long>> topPlayers = new ArrayList<>();
         
+        connectionLock.lock();
         try {
             String query = "SELECT uuid, playtime FROM players " +
                           "WHERE playtime > 0 " +
@@ -424,6 +466,8 @@ public class DatabaseManager {
         } catch (SQLException e) {
             logger.warning("Failed to get top players by playtime");
             e.printStackTrace();
+        } finally {
+            connectionLock.unlock();
         }
         
         return topPlayers;
@@ -435,6 +479,7 @@ public class DatabaseManager {
     public List<Map.Entry<UUID, Integer>> getTopByBlocksExplored(int limit) {
         List<Map.Entry<UUID, Integer>> topPlayers = new ArrayList<>();
         
+        connectionLock.lock();
         try {
             String query = "SELECT uuid, total_blocks_explored FROM players " +
                           "WHERE total_blocks_explored > 0 " +
@@ -457,6 +502,8 @@ public class DatabaseManager {
         } catch (SQLException e) {
             logger.warning("Failed to get top explorers");
             e.printStackTrace();
+        } finally {
+            connectionLock.unlock();
         }
         
         return topPlayers;
@@ -468,6 +515,7 @@ public class DatabaseManager {
     public List<Map.Entry<UUID, Integer>> getTopByQuestsCompleted(int limit) {
         List<Map.Entry<UUID, Integer>> topPlayers = new ArrayList<>();
         
+        connectionLock.lock();
         try {
             String query = "SELECT uuid, quests_completed FROM players " +
                           "WHERE quests_completed > 0 " +
@@ -490,6 +538,8 @@ public class DatabaseManager {
         } catch (SQLException e) {
             logger.warning("Failed to get top by quests completed");
             e.printStackTrace();
+        } finally {
+            connectionLock.unlock();
         }
         
         return topPlayers;
@@ -501,6 +551,7 @@ public class DatabaseManager {
     public List<Map.Entry<UUID, Integer>> getTopByBlockType(String blockType, int limit) {
         List<Map.Entry<UUID, Integer>> topPlayers = new ArrayList<>();
         
+        connectionLock.lock();
         try {
             String query = "SELECT uuid, count FROM blocks_mined " +
                           "WHERE block_type = ? " +
@@ -524,6 +575,8 @@ public class DatabaseManager {
         } catch (SQLException e) {
             logger.warning("Failed to get top by block type: " + blockType);
             e.printStackTrace();
+        } finally {
+            connectionLock.unlock();
         }
         
         return topPlayers;
@@ -535,6 +588,7 @@ public class DatabaseManager {
     public List<Map.Entry<UUID, Integer>> getTopByMobType(String mobType, int limit) {
         List<Map.Entry<UUID, Integer>> topPlayers = new ArrayList<>();
         
+        connectionLock.lock();
         try {
             String query = "SELECT uuid, count FROM mobs_killed " +
                           "WHERE mob_type = ? " +
@@ -558,6 +612,8 @@ public class DatabaseManager {
         } catch (SQLException e) {
             logger.warning("Failed to get top by mob type: " + mobType);
             e.printStackTrace();
+        } finally {
+            connectionLock.unlock();
         }
         
         return topPlayers;
@@ -568,18 +624,22 @@ public class DatabaseManager {
      */
     public void close() {
         if (connection != null) {
+            connectionLock.lock();
             try {
                 connection.close();
                 logger.info("Database connection closed");
             } catch (SQLException e) {
                 logger.warning("Failed to close database connection");
                 e.printStackTrace();
+            } finally {
+                connectionLock.unlock();
             }
         }
     }
     
     /**
      * Get database connection (for advanced queries)
+     * Not guarded by connectionLock: only safe while nothing is being saved
      */
     public Connection getConnection() {
         return connection;

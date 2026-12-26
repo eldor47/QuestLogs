@@ -47,6 +47,9 @@ public class PlayerStats {
     // Last recorded activity timestamp
     private long lastSeen;
     
+    // Whether something changed since the last copy for saving
+    private boolean changed;
+    
     public PlayerStats(UUID playerId) {
         this.playerId = playerId;
         this.totalBlocksExplored = 0;
@@ -61,6 +64,27 @@ public class PlayerStats {
         this.playtime = 0;
         this.firstSeen = System.currentTimeMillis();
         this.lastSeen = System.currentTimeMillis();
+    }
+    
+    /**
+     * Take a copy that can be saved on another thread while this one keeps changing
+     */
+    public PlayerStats copyForSaving() {
+        PlayerStats copy = new PlayerStats(playerId);
+        copy.totalBlocksExplored = totalBlocksExplored;
+        copy.blocksMined.putAll(blocksMined);
+        copy.blocksBroken.putAll(blocksBroken);
+        copy.blocksPlaced.putAll(blocksPlaced);
+        copy.itemsCrafted.putAll(itemsCrafted);
+        copy.mobsKilled.putAll(mobsKilled);
+        copy.questsCompleted = questsCompleted;
+        copy.challengesWon = challengesWon;
+        copy.challengesParticipated = challengesParticipated;
+        copy.playtime = playtime;
+        copy.firstSeen = firstSeen;
+        copy.lastSeen = lastSeen;
+        changed = false;
+        return copy;
     }
     
     // Getters
@@ -114,6 +138,10 @@ public class PlayerStats {
     
     public long getLastSeen() {
         return lastSeen;
+    }
+    
+    public boolean isChanged() {
+        return changed;
     }
     
     // Get specific stat value
@@ -239,6 +267,7 @@ public class PlayerStats {
     
     private void updateLastSeen() {
         this.lastSeen = System.currentTimeMillis();
+        this.changed = true;
     }
     
     // Get total counts across all types

@@ -5,6 +5,7 @@ import com.questlogs.database.DatabaseManager;
 import com.questlogs.models.PlayerStats;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Logger;
 
 /**
@@ -19,18 +20,24 @@ public class StatsManager {
     // Cache of player stats (playerId -> PlayerStats)
     private final Map<UUID, PlayerStats> playerStats;
     
+    // Copies waiting to be written (playerId -> newest copy). A copy is taken out and
+    // written under saveLock, so an older one can never overwrite a newer one.
+    private final Map<UUID, PlayerStats> pendingSaves;
+    private final Object saveLock = new Object();
+    
     public StatsManager(QuestLogsPlugin plugin) {
         this.plugin = plugin;
         this.logger = plugin.getLogger();
         this.database = new DatabaseManager(plugin);
         this.playerStats = new HashMap<>();
+        this.pendingSaves = new ConcurrentHashMap<>();
         
         loadStats();
         
         // Auto-save stats periodically
         int saveInterval = plugin.getConfig().getInt("auto-save-interval", 300) * 20; // Convert seconds to ticks
-        plugin.getServer().getScheduler().runTaskTimerAsynchronously(plugin, 
-            this::saveStats, saveInterval, saveInterval);
+        plugin.getServer().getScheduler().runTaskTimer(plugin, 
+            this::autoSave, saveInterval, saveInterval);
     }
     
     /**
@@ -64,28 +71,72 @@ public class StatsManager {
     }
     
     /**
-     * Save stats to SQLite database
+     * Save all changed stats to SQLite database now, on the calling (main) thread
      */
     public void saveStats() {
-        int savedCount = 0;
-        
-        for (PlayerStats stats : playerStats.values()) {
-            database.savePlayerStats(stats);
-            savedCount++;
-        }
-        
-        logger.info("Saved stats for " + savedCount + " players to database");
+        copyChangedStats();
+        writePendingSaves();
     }
     
     /**
-     * Save stats for a specific player only
+     * Save all changed stats without holding up the main thread: only the copies are made here
+     */
+    private void autoSave() {
+        copyChangedStats();
+        if (!pendingSaves.isEmpty()) {
+            plugin.getServer().getScheduler().runTaskAsynchronously(plugin, this::writePendingSaves);
+        }
+    }
+    
+    private void copyChangedStats() {
+        for (PlayerStats stats : playerStats.values()) {
+            if (stats.isChanged()) {
+                pendingSaves.put(stats.getPlayerId(), stats.copyForSaving());
+            }
+        }
+    }
+    
+    private void writePendingSaves() {
+        int savedCount = 0;
+        
+        for (UUID playerId : new ArrayList<>(pendingSaves.keySet())) {
+            if (writePendingSave(playerId)) {
+                savedCount++;
+            }
+        }
+        
+        if (savedCount > 0) {
+            logger.info("Saved stats for " + savedCount + " players to database");
+        }
+    }
+    
+    private boolean writePendingSave(UUID playerId) {
+        synchronized (saveLock) {
+            PlayerStats stats = pendingSaves.remove(playerId);
+            if (stats == null) {
+                return false; // Already written by another save
+            }
+            if (!database.savePlayerStats(stats)) {
+                pendingSaves.putIfAbsent(playerId, stats); // Try again with the next auto-save
+                return false;
+            }
+            return true;
+        }
+    }
+    
+    /**
+     * Save stats for a specific player only, without holding up the main thread
      * This is more efficient than saveStats() when only one player's data changed
      */
     public void savePlayerStats(UUID playerId) {
         PlayerStats stats = playerStats.get(playerId);
         if (stats != null) {
-            database.savePlayerStats(stats);
-            logger.info("Saved stats for player " + playerId + " to database");
+            pendingSaves.put(playerId, stats.copyForSaving());
+            plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+                if (writePendingSave(playerId)) {
+                    logger.info("Saved stats for player " + playerId + " to database");
+                }
+            });
         } else {
             logger.warning("Could not save stats for player " + playerId + " - not found in cache");
         }
@@ -95,10 +146,9 @@ public class StatsManager {
      * Clear stats for a specific player
      */
     public void clearPlayerStats(UUID playerId) {
-        playerStats.remove(playerId);
-        // Create new empty stats to clear database
-        PlayerStats emptyStats = new PlayerStats(playerId);
-        database.savePlayerStats(emptyStats);
+        // Save new empty stats to clear database
+        playerStats.put(playerId, new PlayerStats(playerId));
+        savePlayerStats(playerId);
     }
     
     /**
