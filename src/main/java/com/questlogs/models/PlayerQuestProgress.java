@@ -18,6 +18,17 @@ public class PlayerQuestProgress {
         this.mobProgress = new HashMap<>();
     }
     
+    /**
+     * Copy that can be saved on another thread while this one keeps changing
+     */
+    public PlayerQuestProgress copy() {
+        PlayerQuestProgress copy = new PlayerQuestProgress(playerId);
+        copy.questProgress.putAll(questProgress);
+        blockProgress.forEach((questId, blocks) -> copy.blockProgress.put(questId, new HashMap<>(blocks)));
+        mobProgress.forEach((questId, mobs) -> copy.mobProgress.put(questId, new HashMap<>(mobs)));
+        return copy;
+    }
+    
     public UUID getPlayerId() {
         return playerId;
     }

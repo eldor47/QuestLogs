@@ -228,6 +228,8 @@ public class QuestAdminCommand implements CommandExecutor {
         }
         
         if (reset) {
+            plugin.getProgressManager().flushProgress();
+            
             // Notify admin
             sender.sendMessage(ChatColor.GREEN + "✓ Reset quest progress for " + playerName + " on quest '" + quest.getName() + "'");
             

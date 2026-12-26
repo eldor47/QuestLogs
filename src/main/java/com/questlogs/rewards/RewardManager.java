@@ -29,6 +29,9 @@ public class RewardManager {
      * @return Formatted string of rewards given (e.g., "5x Diamond, 1x Iron Sword")
      */
     public String giveRewards(Player player, Quest quest) {
+        // The completed quest must be on disk before anything is paid out
+        plugin.getProgressManager().flushProgress();
+        
         if (!plugin.getConfig().getBoolean("auto-give-rewards", true)) {
             return quest.getReward(); // Return reward string if auto-give is disabled
         }

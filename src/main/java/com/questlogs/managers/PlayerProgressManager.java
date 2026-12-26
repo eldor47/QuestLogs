@@ -8,21 +8,47 @@ import org.bukkit.configuration.file.YamlConfiguration;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.*;
 
 public class PlayerProgressManager {
+    
+    // Longest time progress may stay unsaved, in seconds
+    private static final int MAX_SAVE_INTERVAL = 30;
     
     private final QuestLogsPlugin plugin;
     private final Map<UUID, PlayerQuestProgress> playerProgress;
     private File progressFile;
     
+    // Progress changes are only marked here and written in batches (see autoSave).
+    // Every snapshot gets a version, so an older one can never overwrite a newer one.
+    private final Object saveLock = new Object(); // Guards the progress file and savedVersion
+    private volatile boolean dirty;
+    private long snapshotVersion; // Main thread only
+    private long savedVersion;
+    
     public PlayerProgressManager(QuestLogsPlugin plugin) {
         this.plugin = plugin;
         this.playerProgress = new HashMap<>();
         this.progressFile = new File(plugin.getDataFolder(), "progress.yml");
+        
+        // Write changed progress periodically
+        int interval = plugin.getConfig().getInt("auto-save-interval", 300);
+        long saveTicks = Math.max(1, Math.min(interval, MAX_SAVE_INTERVAL)) * 20L; // Convert seconds to ticks
+        plugin.getServer().getScheduler().runTaskTimer(plugin, this::autoSave, saveTicks, saveTicks);
     }
     
     public void loadProgress() {
+        // On a reload, don't lose progress that is not on disk yet
+        flushProgress();
+        
         if (!progressFile.exists()) {
             return;
         }
@@ -90,10 +116,90 @@ public class PlayerProgressManager {
         }
     }
     
+    /**
+     * Write all progress to disk now, on the calling (main) thread
+     */
     public void saveProgress() {
-        FileConfiguration config = new YamlConfiguration();
+        dirty = false;
+        writeProgress(playerProgress, ++snapshotVersion);
+    }
+    
+    /**
+     * Write progress to disk now, but only if something is not saved yet.
+     * Called before rewards are paid, so a crash can't make a player complete the quest again.
+     */
+    public void flushProgress() {
+        synchronized (saveLock) {
+            if (!dirty && savedVersion == snapshotVersion) {
+                return;
+            }
+        }
+        saveProgress();
+    }
+    
+    /**
+     * Write changed progress without holding up the main thread: only the copy is made here
+     */
+    private void autoSave() {
+        if (!dirty) {
+            return;
+        }
+        dirty = false;
         
+        Map<UUID, PlayerQuestProgress> snapshot = new HashMap<>();
         for (Map.Entry<UUID, PlayerQuestProgress> entry : playerProgress.entrySet()) {
+            snapshot.put(entry.getKey(), entry.getValue().copy());
+        }
+        long version = ++snapshotVersion;
+        
+        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> writeProgress(snapshot, version));
+    }
+    
+    private void writeProgress(Map<UUID, PlayerQuestProgress> progressByPlayer, long version) {
+        synchronized (saveLock) {
+            if (version <= savedVersion) {
+                return; // Newer progress is already on disk
+            }
+            
+            try {
+                writeAtomically(toYaml(progressByPlayer));
+                savedVersion = version;
+            } catch (IOException e) {
+                dirty = true; // Try again with the next auto-save
+                plugin.getLogger().severe("Could not save progress file!");
+                e.printStackTrace();
+            }
+        }
+    }
+    
+    /**
+     * Replace the progress file in one step, so a crash never leaves a half-written file
+     */
+    private void writeAtomically(String yaml) throws IOException {
+        Path target = progressFile.toPath();
+        Path temp = target.resolveSibling(progressFile.getName() + ".tmp");
+        Files.createDirectories(target.getParent());
+        
+        try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            ByteBuffer content = ByteBuffer.wrap(yaml.getBytes(StandardCharsets.UTF_8));
+            while (content.hasRemaining()) {
+                channel.write(content);
+            }
+            channel.force(true);
+        }
+        
+        try {
+            Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+    
+    private String toYaml(Map<UUID, PlayerQuestProgress> progressByPlayer) {
+        YamlConfiguration config = new YamlConfiguration();
+        
+        for (Map.Entry<UUID, PlayerQuestProgress> entry : progressByPlayer.entrySet()) {
             String uuidString = entry.getKey().toString();
             PlayerQuestProgress progress = entry.getValue();
             
@@ -122,12 +228,7 @@ public class PlayerProgressManager {
             }
         }
         
-        try {
-            config.save(progressFile);
-        } catch (IOException e) {
-            plugin.getLogger().severe("Could not save progress file!");
-            e.printStackTrace();
-        }
+        return config.saveToString();
     }
     
     public PlayerQuestProgress getPlayerProgress(UUID playerId) {
@@ -137,13 +238,13 @@ public class PlayerProgressManager {
     public void setPlayerProgress(UUID playerId, String questId, int amount) {
         PlayerQuestProgress progress = getPlayerProgress(playerId);
         progress.setProgress(questId, amount);
-        saveProgress();
+        dirty = true;
     }
     
     public void addPlayerProgress(UUID playerId, String questId, int amount) {
         PlayerQuestProgress progress = getPlayerProgress(playerId);
         progress.addProgress(questId, amount);
-        saveProgress();
+        dirty = true;
     }
     
     public int getPlayerProgress(UUID playerId, String questId) {
@@ -155,13 +256,13 @@ public class PlayerProgressManager {
     public void addBlockProgress(UUID playerId, String questId, String blockType, int amount) {
         PlayerQuestProgress progress = getPlayerProgress(playerId);
         progress.addBlockProgress(questId, blockType, amount);
-        saveProgress();
+        dirty = true;
     }
     
     public void setBlockProgress(UUID playerId, String questId, String blockType, int amount) {
         PlayerQuestProgress progress = getPlayerProgress(playerId);
         progress.setBlockProgress(questId, blockType, amount);
-        saveProgress();
+        dirty = true;
     }
     
     public int getBlockProgress(UUID playerId, String questId, String blockType) {
@@ -178,13 +279,13 @@ public class PlayerProgressManager {
     public void addMobProgress(UUID playerId, String questId, String mobType, int amount) {
         PlayerQuestProgress progress = getPlayerProgress(playerId);
         progress.addMobProgress(questId, mobType, amount);
-        saveProgress();
+        dirty = true;
     }
     
     public void setMobProgress(UUID playerId, String questId, String mobType, int amount) {
         PlayerQuestProgress progress = getPlayerProgress(playerId);
         progress.setMobProgress(questId, mobType, amount);
-        saveProgress();
+        dirty = true;
     }
     
     public int getMobProgress(UUID playerId, String questId, String mobType) {

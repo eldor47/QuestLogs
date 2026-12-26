@@ -45,7 +45,8 @@ auto-give-rewards: true
 # Performance Settings
 # ==========================================
 
-# How often to save player progress (in seconds)
+# How often to save player progress and stats (in seconds)
+# Quest progress is saved at least every 30 seconds, and right away when a quest is completed
 # Lower = more frequent saves, higher server load
 # Higher = less frequent saves, potential data loss on crash
 auto-save-interval: 300
